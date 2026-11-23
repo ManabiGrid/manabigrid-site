@@ -66,7 +66,7 @@ class RatingBuildTests(unittest.TestCase):
             self.assertIn('data-rating-unit="jhs-math-1-example"', lesson)
             self.assertIn('data-rating-lesson="L01"', lesson)
             self.assertIn('data-rating-feedback-url="' + build_site.FORM_URL + '"', lesson)
-            self.assertIn('hidden aria-label="このレッスンはどうでしたか"', lesson)
+            self.assertIn('hidden aria-labelledby="lesson-rating-title"', lesson)
             self.assertEqual(lesson.count("data-rating-count-unit="), 1)
             unit = build_site.unit_body(self.unit)
             self.assertEqual(unit.count("data-rating-count-unit="), 1)
@@ -75,7 +75,7 @@ class RatingBuildTests(unittest.TestCase):
             self.assertEqual(page.count("_assets/rating.js"), 1)
             self.assertEqual(page.count("_assets/rating.css"), 1)
             self.assertIn(
-                "connect-src https://script.google.com https://script.googleusercontent.com;",
+                f"connect-src {ENDPOINT} https://script.googleusercontent.com;",
                 page,
             )
             ordinary = build_site.page(Path("index.html"), "例", "説明", "<p>本文</p>", [], "page-home")

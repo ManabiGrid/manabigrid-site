@@ -27,7 +27,7 @@ class RatingGateTests(unittest.TestCase):
             f'<section class="lesson-rating" data-rating-unit="{unit}" '
             f'data-rating-lesson="{lesson}" '
             f'data-rating-feedback-url="{check_site.RATING_FEEDBACK_URL}" '
-            'hidden aria-label="このレッスンはどうでしたか">'
+            'hidden aria-labelledby="lesson-rating-title">'
             f'<p class="rating-count" data-rating-count-unit="{unit}" hidden></p>'
             '</section></article></main>'
             '<script src="../../../../_assets/rating.js" defer></script></body></html>'
@@ -236,19 +236,21 @@ class RatingGateTests(unittest.TestCase):
         ))
         self.assertTrue(check_site.theme_storage_contract_errors(script, ["_assets/extra.js"]))
 
-    def test_csp_allows_only_two_rating_hosts_on_rating_pages(self) -> None:
+    def test_csp_allows_only_configured_deployment_and_get_redirect_host(self) -> None:
         base = (
             "default-src 'self'; script-src 'self'; connect-src 'none'; "
             "object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
         )
-        sources = "connect-src https://script.google.com https://script.googleusercontent.com"
+        sources = f"connect-src {ENDPOINT} https://script.googleusercontent.com"
         enabled = base.replace("connect-src 'none'", sources)
         self.assertEqual(check_site.csp_contract_errors(base), [])
-        self.assertEqual(check_site.csp_contract_errors(enabled, True), [])
+        self.assertEqual(check_site.csp_contract_errors(enabled, ENDPOINT), [])
         self.assertTrue(check_site.csp_contract_errors(enabled, False))
-        self.assertTrue(check_site.csp_contract_errors(base, True))
+        self.assertTrue(check_site.csp_contract_errors(base, ENDPOINT))
         for csp in (
             enabled + "; connect-src https://example.com",
+            enabled.replace(ENDPOINT, "https://script.google.com"),
+            enabled.replace(ENDPOINT, ENDPOINT.replace("test_deployment-123", "OTHER")),
             enabled.replace(sources, sources + " https://example.com"),
             enabled.replace(sources, "connect-src https://script.google.com"),
             enabled.replace(sources, "connect-src https://script.googleusercontent.com"),
@@ -256,16 +258,16 @@ class RatingGateTests(unittest.TestCase):
             enabled.replace("https://script.googleusercontent.com", "https://*.googleusercontent.com"),
             enabled.replace("script-src 'self'", "script-src *"),
         ):
-            self.assertTrue(check_site.csp_contract_errors(csp, True))
+            self.assertTrue(check_site.csp_contract_errors(csp, ENDPOINT))
 
-    def test_host_allowlist_only_adds_rating_host_when_enabled(self) -> None:
+    def test_rating_endpoint_is_not_allowed_as_a_general_link(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             page = root / "index.html"
             def status(value: str, endpoint: str) -> str:
                 return check_site.validate_link(page, "a", "href", value, root, {}, endpoint)[0]
             self.assertEqual(status(ENDPOINT, ""), "error")
-            self.assertEqual(status(ENDPOINT, ENDPOINT), "external")
+            self.assertEqual(status(ENDPOINT, ENDPOINT), "error")
             self.assertEqual(status(ENDPOINT.replace("test_deployment-123", "other_deployment"), ENDPOINT), "error")
             self.assertEqual(status(ENDPOINT + "?unit=test", ENDPOINT), "error")
             self.assertEqual(status(ENDPOINT.replace("script.google.com", "script.googleusercontent.com"), ENDPOINT), "error")

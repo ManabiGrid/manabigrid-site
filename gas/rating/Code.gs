@@ -7,10 +7,13 @@ var RATING_CONFIG = Object.freeze({
   sheetName: 'ratings',
   maxBodyLength: 512,
   windowMs: 60000,
-  globalPerMinute: 120,
+  writePerMinute: 120,
+  readPerMinute: 120,
+  countCacheSeconds: 600,
+  maxUnits: 200,
   lessonPerMinute: 20,
   lockTimeoutMs: 2000,
-  cachePrefix: 'manabigrid-rating-v1:'
+  cachePrefix: 'manabigrid-rating-v2:'
 });
 
 var RATING_HEADERS = Object.freeze(['timestamp', 'unit', 'lesson', 'rating', 'reason']);
@@ -57,7 +60,7 @@ function doPost(e) {
   }
 
   return ratingWithLock_(function () {
-    if (!ratingReserveRate_(fields.unit, fields.lesson)) {
+    if (!ratingReserveRate_('write', fields.unit, fields.lesson)) {
       return {ok: false, error: 'rate_limited'};
     }
     var sheet = ratingSheet_();
@@ -84,20 +87,58 @@ function doGet(e) {
     return ratingJson_({ok: false, error: 'invalid_request'});
   }
 
+  // Execute-as-owner deployment: the user lock serializes read admission only.
+  // GET never takes the script (write) lock and never opens the spreadsheet.
   return ratingWithLock_(function () {
-    if (!ratingReserveRate_(null, null)) return {ok: false, error: 'rate_limited'};
-    var sheet = ratingSheet_();
-    var lastRow = sheet.getLastRow();
-    var got = 0;
-    if (lastRow > 1) {
-      var rows = sheet.getRange(2, 2, lastRow - 1, 4).getValues();
-      rows.forEach(function (row) {
-        if (row[0] === fields.unit && ratingValidLesson_(row[1]) &&
-            row[2] === 'got' && row[3] === '') got += 1;
-      });
+    if (!ratingReserveRate_('read', null, null)) return {ok: false, error: 'rate_limited'};
+    var key = RATING_CONFIG.cachePrefix + 'count:' + fields.unit;
+    var raw = CacheService.getScriptCache().getAll([key])[key];
+    if (!raw) return {ok: false, error: 'service_unavailable'};
+    var value = JSON.parse(raw);
+    if (value.unit !== fields.unit ||
+        !(value.got === null || (Number.isSafeInteger(value.got) && value.got > 10))) {
+      throw new Error('rating_cache_invalid');
     }
-    return {unit: fields.unit, got: got > 10 ? got : null};
+    return {unit: value.unit, got: value.got};
+  }, 'read');
+}
+
+/** Owner-only: run once, then install a five-minute time-driven trigger.
+ * A cache miss does not make public GET scan the sheet. Reads can be stale by
+ * one refresh interval; an expired/evicted cache hides the count until refresh.
+ */
+function refreshRatingCounts() {
+  var units = ratingAllowedUnits_();
+  var totals = Object.create(null);
+  units.forEach(function (unit) { totals[unit] = 0; });
+  var sheet = ratingSheet_();
+  var lastRow = sheet.getLastRow();
+  if (lastRow > 1) {
+    sheet.getRange(2, 2, lastRow - 1, 4).getValues().forEach(function (row) {
+      if (Object.prototype.hasOwnProperty.call(totals, row[0]) &&
+          ratingValidLesson_(row[1]) && row[2] === 'got' && row[3] === '') {
+        totals[row[0]] += 1;
+      }
+    });
+  }
+  var updates = {};
+  units.forEach(function (unit) {
+    updates[RATING_CONFIG.cachePrefix + 'count:' + unit] = JSON.stringify({
+      unit: unit, got: totals[unit] > 10 ? totals[unit] : null
+    });
   });
+  CacheService.getScriptCache().putAll(updates, RATING_CONFIG.countCacheSeconds);
+}
+
+/** Deployment-owned allowlist, exported from the fresh site's units inventory. */
+function ratingAllowedUnits_() {
+  var units = JSON.parse(PropertiesService.getScriptProperties().getProperty('RATING_ALLOWED_UNITS'));
+  if (!Array.isArray(units) || units.length === 0 || units.length > RATING_CONFIG.maxUnits ||
+      units.some(function (unit, index) {
+        var match = typeof unit === 'string' ? /^[a-z0-9-]{3,80}$/.exec(unit) : null;
+        return match === null || match[0] !== unit || units.indexOf(unit) !== index;
+      })) throw new Error('rating_units_invalid');
+  return units;
 }
 
 /** Parse the URLSearchParams wire format without trusting flattened e.parameter. */
@@ -121,21 +162,21 @@ function ratingValidUnit_(unit) {
   if (typeof unit !== 'string') return false;
   var match = /^[a-z0-9-]{3,80}$/.exec(unit);
   // JavaScript's $ can also match before a final newline. Require the whole value.
-  return match !== null && match[0] === unit;
+  return match !== null && match[0] === unit && ratingAllowedUnits_().indexOf(unit) !== -1;
 }
 
 function ratingValidLesson_(lesson) {
   return typeof lesson === 'string' && lesson.length === 3 && /^L\d{2}$/.test(lesson);
 }
 
-/** Sliding 60-second admission limits. Caller must hold the script lock. */
-function ratingReserveRate_(unit, lesson) {
+/** Sliding 60-second limits. Caller holds the lane-specific lock. */
+function ratingReserveRate_(lane, unit, lesson) {
   var cache = CacheService.getScriptCache();
   var now = Date.now();
-  var keys = [RATING_CONFIG.cachePrefix + 'global'];
-  var limits = [RATING_CONFIG.globalPerMinute];
+  var keys = [RATING_CONFIG.cachePrefix + lane + ':global'];
+  var limits = [lane === 'read' ? RATING_CONFIG.readPerMinute : RATING_CONFIG.writePerMinute];
   if (unit !== null && lesson !== null) {
-    keys.push(RATING_CONFIG.cachePrefix + 'lesson:' + unit + ':' + lesson);
+    keys.push(RATING_CONFIG.cachePrefix + 'write:lesson:' + unit + ':' + lesson);
     limits.push(RATING_CONFIG.lessonPerMinute);
   }
   var cached = cache.getAll(keys);
@@ -179,11 +220,11 @@ function ratingCheckHeaders_(sheet) {
   }
 }
 
-function ratingWithLock_(operation) {
+function ratingWithLock_(operation, lane) {
   var lock;
   var locked = false;
   try {
-    lock = LockService.getScriptLock();
+    lock = lane === 'read' ? LockService.getUserLock() : LockService.getScriptLock();
     locked = lock.tryLock(RATING_CONFIG.lockTimeoutMs);
     if (!locked) return ratingJson_({ok: false, error: 'busy'});
     return ratingJson_(operation());

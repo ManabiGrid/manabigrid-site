@@ -43,7 +43,7 @@
       body,
       credentials: 'omit',
       referrerPolicy: 'no-referrer',
-    }).catch(() => {});
+    }).then(() => true, () => false);
   };
 
   const createRating = (section) => {
@@ -68,10 +68,9 @@
     };
 
     const title = element('h2', 'rating-title', 'このレッスンはどうでしたか');
+    title.id = 'lesson-rating-title';
     const actions = element('div', 'rating-actions');
     const options = element('div', 'rating-options');
-    options.setAttribute('role', 'group');
-    options.setAttribute('aria-label', 'このレッスンはどうでしたか');
     const status = element('p', 'rating-status');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
@@ -90,14 +89,23 @@
     let initialPost = Promise.resolve();
     const ratingButtons = [];
     const reasonButtons = [];
-    const thank = (moveFocus = false) => {
+    const lockControls = (message, moveFocus = false) => {
       rated = true;
       ratingButtons.forEach((button) => { button.disabled = true; });
       options.hidden = true;
       // Focus supplies the announcement after a click; do not also announce it live.
       if (moveFocus) status.setAttribute('aria-live', 'off');
-      status.textContent = 'ありがとう';
+      status.textContent = message;
       if (moveFocus) status.focus({ preventScroll: true });
+    };
+
+    const attempted = '今日は送信を試みています（保存結果は確認できません）。';
+    const showResult = (sent, label) => {
+      status.setAttribute('aria-live', 'polite');
+      status.textContent = sent
+        ? `「${label}」を送信しました。保存結果は確認できません。`
+        : `「${label}」を送信できませんでした。保存済みの可能性があるため、自動再送はしません。`;
+      return sent;
     };
 
     RATINGS.forEach(([value, label]) => {
@@ -108,14 +116,16 @@
         const today = localDay();
         if (rated) return;
         if (savedDay() === today) {
-          thank(true);
+          lockControls(attempted, true);
           return;
         }
         selectedRating = value;
         saveDay(today);
         button.setAttribute('aria-pressed', 'true');
-        thank(true);
-        initialPost = postRating(unit, lesson, value);
+        lockControls(`「${label}」を送信中…`, true);
+        initialPost = postRating(unit, lesson, value).then((sent) => {
+          return showResult(sent, label);
+        });
         reasons.hidden = value === 'got';
       });
       ratingButtons.push(button);
@@ -131,8 +141,13 @@
         reasonSent = true;
         reasonButtons.forEach((item) => { item.disabled = true; });
         button.setAttribute('aria-pressed', 'true');
-        thank(true);
-        initialPost.then(() => postRating(unit, lesson, selectedRating, value));
+        // A reason is a separate explicit answer, even when the first save is unknown.
+        initialPost.then(() => {
+          lockControls(`理由「${label}」を送信中…`, true);
+          return postRating(unit, lesson, selectedRating, value).then((reasonOk) => {
+            showResult(reasonOk, label);
+          });
+        });
       });
       reasonButtons.push(button);
       reasonOptions.append(button);
@@ -141,7 +156,7 @@
     actions.append(options, status);
     const feedbackUrl = section.dataset.ratingFeedbackUrl;
     if (feedbackUrl) {
-      const feedback = element('a', 'rating-feedback', 'ひとこと書く');
+      const feedback = element('a', 'rating-feedback', 'ひとこと書く（新しいタブ）');
       feedback.href = feedbackUrl;
       feedback.target = '_blank';
       feedback.rel = 'noopener noreferrer';
@@ -149,7 +164,7 @@
       actions.append(feedback);
     }
     section.append(title, actions, reasons);
-    if (savedDay() === localDay()) thank();
+    if (savedDay() === localDay()) lockControls(attempted);
     section.hidden = false;
   };
 

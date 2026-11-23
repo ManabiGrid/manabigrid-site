@@ -2234,7 +2234,7 @@ def page(
         "data-rating-unit=" in body or "data-rating-count-unit=" in body
     )
     connect_source = (
-        "https://script.google.com https://script.googleusercontent.com"
+        SITE_CONFIG["rating_endpoint"] + " https://script.googleusercontent.com"
         if has_rating else "'none'"
     )
     rating_style = (
@@ -2436,7 +2436,7 @@ def lesson_rating(doc: Doc, unit: Unit) -> str:
         + html.escape(unit.slug, quote=True)
         + f'" data-rating-lesson="L{number:02}" data-rating-feedback-url="'
         + html.escape(FORM_URL, quote=True)
-        + '" hidden aria-label="このレッスンはどうでしたか"></section>'
+        + '" hidden aria-labelledby="lesson-rating-title"></section>'
         + rating_count(unit.slug)
     )
 
@@ -3189,7 +3189,7 @@ def about_body() -> str:
         '名前、メールアドレス、自由記述、閲覧履歴は送りません。</p>'
         '<p>連打を減らすため、端末にはレッスンごとの押した日付だけを保存します。'
         'Cookieは使いません。単元の集計を読むときは単元IDだけをGoogleへ送ります。'
-        'ページを開くたびに集計を読み込み、Googleの転送先（script.googleusercontent.com）を経て数を受け取ります。'
+        '押さなくても、ページを開くたびに単元IDだけをGoogleへ送り、集計を読み込み、Googleの転送先（script.googleusercontent.com）を経て数を受け取ります。'
         'わかったの集計は10回を超えた場合だけ回数で表示します。'
         '同じ人を見分けないため、人数ではありません。</p>'
         '<p>受け口のスプレッドシートには受信時刻と送った項目が記録されます。'

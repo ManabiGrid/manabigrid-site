@@ -21,7 +21,8 @@ const headers = ['timestamp', 'unit', 'lesson', 'rating', 'reason'];
 function create() {
   const state = {
     now: 1700000000000, rows: [headers.slice()], cache: new Map(), hasSheet: true,
-    lockAvailable: true, releases: 0, sheetReads: 0, sheetWrites: 0,
+    allowedUnits: ['unit-1', 'unit-2', '001', '-12', 'a'.repeat(80)],
+    lockAvailable: true, readLockAvailable: true, readReleases: 0, writeLocks: 0, releases: 0, sheetReads: 0, sheetWrites: 0,
     cacheError: false, readError: false, writeError: false, flushError: false
   };
   class MockDate extends Date {
@@ -61,11 +62,18 @@ function create() {
       createTextOutput(text) { return {text, setMimeType(type) { this.type = type; return this; }}; }
     },
     LockService: {
-      getScriptLock() { return {
+      getUserLock() { return {
+        tryLock() { return state.readLockAvailable; },
+        releaseLock() { state.readReleases += 1; }
+      }; },
+      getScriptLock() { state.writeLocks += 1; return {
         tryLock() { return state.lockAvailable; },
         releaseLock() { state.releases += 1; }
       }; }
     },
+    PropertiesService: {getScriptProperties() { return {
+      getProperty(key) { assert.equal(key, 'RATING_ALLOWED_UNITS'); return JSON.stringify(state.allowedUnits); }
+    }; }},
     CacheService: {
       getScriptCache() { return {
         getAll(keys) {
@@ -156,15 +164,18 @@ if (testCase === 'reject') {
   assert.equal(state.cache.size, 0);
 }
 if (testCase === 'threshold') {
-  const {state, get} = create();
+  const {state, get, context} = create();
+  context.refreshRatingCounts();
   assert.deepEqual(get(), {unit: 'unit-1', got: null});
   for (let i = 0; i < 10; i += 1) state.rows.push([new Date(), 'unit-1', 'L01', 'got', '']);
   state.rows.push([new Date(), 'other-unit', 'L01', 'got', '']);
   state.rows.push([new Date(), 'unit-1', 'L01', 'hard', '']);
   state.rows.push([new Date(), 'unit-1', 'L01', 'lost', 'examples']);
   state.rows.push([new Date(), 'unit-1', 'L01', 'got', 'examples']);
+  context.refreshRatingCounts();
   assert.deepEqual(get(), {unit: 'unit-1', got: null});
   state.rows.push([new Date(), 'unit-1', 'L02', 'got', '']);
+  context.refreshRatingCounts();
   assert.deepEqual(get(), {unit: 'unit-1', got: 11});
   const serialized = JSON.stringify(get());
   assert.equal(serialized.includes('reason'), false);
@@ -192,32 +203,77 @@ if (testCase === 'lesson-limit') {
   assert.equal(state.rows.length, 23);
 }
 if (testCase === 'global-limit') {
-  const {state, post, get} = create();
-  for (let i = 0; i < 120; i += 1) assert.equal(post('unit=unit-' + i + '&lesson=L01&rating=got').ok, true);
-  assert.deepEqual(post('unit=unit-999&lesson=L01&rating=got'), {ok: false, error: 'rate_limited'});
-  assert.deepEqual(get(), {ok: false, error: 'rate_limited'});
+  const {state, post, get, context} = create();
+  context.refreshRatingCounts();
+  for (let i = 0; i < 120; i += 1) assert.equal(post('unit=unit-1&lesson=L' + String(1 + Math.floor(i / 20)).padStart(2, '0') + '&rating=got').ok, true);
+  assert.deepEqual(post('unit=unit-2&lesson=L01&rating=got'), {ok: false, error: 'rate_limited'});
+  assert.deepEqual(get(), {unit: 'unit-1', got: null});
   assert.equal(state.rows.length, 121);
   state.now += 60000;
   assert.equal(post().ok, true);
 }
 if (testCase === 'read-limit') {
-  const {state, get, post} = create();
-  for (let i = 0; i < 120; i += 1) assert.equal(get().got, null);
+  const {state, get, post, context} = create();
+  context.refreshRatingCounts();
   const reads = state.sheetReads;
+  for (let i = 0; i < 120; i += 1) assert.equal(get().got, null);
   assert.deepEqual(get(), {ok: false, error: 'rate_limited'});
-  assert.deepEqual(post(), {ok: false, error: 'rate_limited'});
   assert.equal(state.sheetReads, reads);
-  assert.equal(state.rows.length, 1);
+  assert.equal(state.writeLocks, 0);
+  assert.deepEqual(post(), {ok: true});
+  assert.equal(state.rows.length, 2);
+  state.now += 60000;
+  assert.equal(get().got, null);
 }
 if (testCase === 'lock-failure') {
-  const {state, post, get} = create();
+  const {state, post, get, context} = create();
+  context.refreshRatingCounts();
+  const reads = state.sheetReads;
   state.lockAvailable = false;
   assert.deepEqual(post(), {ok: false, error: 'busy'});
+  assert.equal(get().got, null);
+  state.lockAvailable = true;
+  state.readLockAvailable = false;
   assert.deepEqual(get(), {ok: false, error: 'busy'});
-  assert.equal(state.sheetReads, 0);
+  assert.equal(state.sheetReads, reads);
   assert.equal(state.sheetWrites, 0);
-  assert.equal(state.cache.size, 0);
   assert.equal(state.releases, 0);
+  assert.deepEqual(post(), {ok: true});
+}
+if (testCase === 'allowlist') {
+  const {state, post, get} = create();
+  for (let i = 0; i < 130; i += 1) {
+    const unit = 'invented-unit-' + i;
+    assert.deepEqual(post('unit=' + unit + '&lesson=L01&rating=got'), {ok: false, error: 'invalid_request'});
+    assert.deepEqual(get('unit=' + unit), {ok: false, error: 'invalid_request'});
+  }
+  assert.equal(state.rows.length, 1);
+  assert.equal(state.sheetReads, 0);
+  assert.equal(state.writeLocks, 0);
+  assert.equal(state.cache.size, 0);
+  for (const invalid of [null, [], ['unit-1', 'unit-1'], ['unit-1\n'], ['unit-1\r'], ['unit-1\u2028'], ['unit-1\u2029'], ['UPPER'], Array(201).fill('unit-1')]) {
+    state.allowedUnits = invalid;
+    assert.deepEqual(post(), {ok: false, error: 'invalid_request'});
+  }
+}
+if (testCase === 'cache-only') {
+  const {state, post, get, context} = create();
+  assert.deepEqual(get(), {ok: false, error: 'service_unavailable'});
+  assert.equal(state.sheetReads, 0);
+  context.refreshRatingCounts();
+  const reads = state.sheetReads;
+  state.readError = true;
+  state.lockAvailable = false;
+  assert.equal(get().got, null);
+  state.now += 600000;
+  assert.deepEqual(get(), {ok: false, error: 'service_unavailable'});
+  assert.equal(state.sheetReads, reads);
+  assert.equal(state.writeLocks, 0);
+  state.readError = false;
+  state.lockAvailable = true;
+  assert.deepEqual(post(), {ok: true});
+  state.cache.set('manabigrid-rating-v2:count:unit-1', {value: '{', expires: state.now + 60000});
+  assert.deepEqual(get(), {ok: false, error: 'service_unavailable'});
 }
 if (testCase === 'service-failure') {
   for (const failure of ['cacheError', 'readError', 'writeError']) {
@@ -239,7 +295,7 @@ if (testCase === 'sheet-contract') {
     if (corruption === 'missing') state.hasSheet = false;
     if (corruption === 'header') state.rows[0][0] = 'changed';
     if (corruption === 'extra-column') state.rows[0].push('private');
-    if (corruption === 'cache') state.cache.set('manabigrid-rating-v1:global', {value: '{', expires: state.now + 60000});
+    if (corruption === 'cache') state.cache.set('manabigrid-rating-v2:write:global', {value: '{', expires: state.now + 60000});
     assert.deepEqual(post(), {ok: false, error: 'service_unavailable'});
     assert.equal(state.rows.length, 1);
   }
@@ -285,13 +341,13 @@ class RatingGasTests(unittest.TestCase):
     def test_lesson_rate_limit_blocks_writes_for_sixty_seconds(self) -> None:
         self.run_case("lesson-limit")
 
-    def test_global_rate_limit_blocks_other_units_and_get(self) -> None:
+    def test_write_limit_blocks_other_units_without_consuming_read_limit(self) -> None:
         self.run_case("global-limit")
 
-    def test_public_reads_share_the_global_limit(self) -> None:
+    def test_read_limit_never_consumes_write_budget_or_reads_sheet(self) -> None:
         self.run_case("read-limit")
 
-    def test_lock_contention_never_writes_or_consumes_cache(self) -> None:
+    def test_read_and_write_lock_contention_are_independent(self) -> None:
         self.run_case("lock-failure")
 
     def test_service_failures_are_private_and_fail_closed(self) -> None:
@@ -299,6 +355,12 @@ class RatingGasTests(unittest.TestCase):
 
     def test_missing_sheet_header_drift_and_bad_cache_never_append(self) -> None:
         self.run_case("sheet-contract")
+
+    def test_only_deployment_allowlisted_units_are_accepted(self) -> None:
+        self.run_case("allowlist")
+
+    def test_get_cache_miss_expiry_and_corruption_never_scan_sheet(self) -> None:
+        self.run_case("cache-only")
 
     def test_manual_setup_keeps_existing_rows(self) -> None:
         self.run_case("setup")

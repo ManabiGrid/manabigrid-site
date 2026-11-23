@@ -1829,16 +1829,16 @@ def validate_rating_endpoint(value: object) -> str:
     return value
 
 
-def csp_contract_errors(content: str, rating_page: bool = False) -> List[str]:
-    """Permit only the rating endpoint host and its count GET redirect host.
+def csp_contract_errors(content: str, rating_endpoint: str = "") -> List[str]:
+    """Permit the configured deployment path and the count GET redirect host.
 
     CSP cannot constrain request methods. The rating script contract fixes both
     initial request URLs and prohibits redirects for POST below.
     """
     directives = [item.strip() for item in content.split(";") if item.strip()]
     expected_connect = (
-        "connect-src https://script.google.com https://script.googleusercontent.com"
-        if rating_page else "connect-src 'none'"
+        f"connect-src {rating_endpoint} https://script.googleusercontent.com"
+        if rating_endpoint else "connect-src 'none'"
     )
     required = {
         "default-src 'self'", "script-src 'self'", expected_connect,
@@ -2316,9 +2316,42 @@ def javascript_privacy_contract_errors(
     if not is_rating and re.search(r"\bfetch\s*\(", text, re.IGNORECASE):
         if not any("fetch(" in error for error in errors):
             errors.append(f"forbidden string in js {relative_path}: fetch(")
+    errors.extend(javascript_output_contract_errors(relative_path, text, rating_endpoint))
     if is_rating:
         errors.extend(rating_script_contract_errors(text, rating_endpoint))
     return errors
+
+
+def javascript_output_contract_errors(relative_path: str, text: str, endpoint: str) -> List[str]:
+    """Only reviewed static scripts and a data-only search assignment may execute.
+
+    Static sources remain a review trust boundary; output equality is not a
+    substitute for independent review of edits to those sources or this checker.
+    """
+    static = Path(__file__).resolve().parent / "static"
+    if relative_path in {"_assets/site.js", "_assets/theme.js", "_assets/rating.js"}:
+        if relative_path == "_assets/rating.js" and not endpoint:
+            return [f"unapproved executable script: {relative_path}"]
+        expected = (static / Path(relative_path).name).read_text(encoding="utf-8")
+        if relative_path == "_assets/rating.js":
+            expected = expected.replace('"__RATING_ENDPOINT__"', json.dumps(endpoint))
+        if text != expected:
+            return [f"generated script differs from reviewed template: {relative_path}"]
+        return []
+    if relative_path == "_assets/search-index.js":
+        prefix = "window.MANABIGRID_SEARCH_INDEX = "
+        try:
+            if not text.startswith(prefix) or not text.endswith(";\n"):
+                raise ValueError("wrapper")
+            data = json.loads(text[len(prefix):-2])
+            if not isinstance(data, list) or text != prefix + json.dumps(
+                data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ) + ";\n":
+                raise ValueError("data")
+        except (ValueError, TypeError):
+            return ["search index script is not a data-only JSON assignment"]
+        return []
+    return [f"unapproved executable script: {relative_path}"]
 
 
 def javascript_contract_tokens(text: str) -> Tuple[str, ...]:
@@ -2617,7 +2650,8 @@ def rating_html_contract_errors(
             or attrs.get("data-rating-unit") != unit
             or attrs.get("data-rating-lesson") != lesson_id
             or attrs.get("data-rating-feedback-url") != RATING_FEEDBACK_URL
-            or attrs.get("aria-label") != "このレッスンはどうでしたか"
+            or attrs.get("aria-labelledby") != "lesson-rating-title"
+            or "aria-label" in attrs
         ):
             errors.append(f"lesson rating identity differs: {relative_path}")
     return errors
@@ -2725,10 +2759,7 @@ def validate_link(
         if parsed.netloc and tag == "a" and attr == "href":
             host = parsed.netloc.lower().split(":")[0]
             # The redirect host is for the count GET, never a general link or asset.
-            if host in ALLOWED_EXTERNAL_HOSTS or (
-                rating_endpoint and value == rating_endpoint
-                and re.fullmatch(RATING_ENDPOINT_PATTERN, value)
-            ):
+            if host in ALLOWED_EXTERNAL_HOSTS:
                 return "external", "", None
         return "error", f"external {attr} not allowed: {value}", None
 
@@ -3241,7 +3272,7 @@ def main() -> int:
         rating_page = bool(rating_endpoint) and (
             "data-rating-unit=" in parsed.raw_text or "data-rating-count-unit=" in parsed.raw_text
         )
-        if csp_contract_errors(parsed.csp_content, rating_page):
+        if csp_contract_errors(parsed.csp_content, rating_endpoint if rating_page else ""):
             errors.append(f"restrictive CSP missing or incomplete: {path.name}")
         if not parsed.has_main:
             errors.append(f"main missing: {path.name}")
