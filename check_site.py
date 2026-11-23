@@ -1830,10 +1830,10 @@ def validate_rating_endpoint(value: object) -> str:
 
 
 def csp_contract_errors(content: str, rating_endpoint: str = "") -> List[str]:
-    """Permit the configured deployment path and the count GET redirect host.
+    """Permit the configured deployment path and the Google redirect host.
 
     CSP cannot constrain request methods. The rating script contract fixes both
-    initial request URLs and prohibits redirects for POST below.
+    initial request URLs and requires follow for the opaque POST below.
     """
     directives = [item.strip() for item in content.split(";") if item.strip()]
     expected_connect = (
@@ -2443,7 +2443,7 @@ def rating_script_contract_errors(text: str, endpoint: str) -> List[str]:
         for call in re.findall(r"\bfetch\s*\(.*?\}\s*\)", text, re.DOTALL)
     ]
     expected_calls = [javascript_contract_tokens(value) for value in (
-        "fetch(ENDPOINT,{method:'POST',mode:'no-cors',redirect:'error',body,credentials:'omit',referrerPolicy:'no-referrer',})",
+        "fetch(ENDPOINT,{method:'POST',mode:'no-cors',redirect:'follow',body,credentials:'omit',referrerPolicy:'no-referrer',})",
         "fetch(ENDPOINT+'?unit='+encodeURIComponent(unit),{method:'GET',credentials:'omit',referrerPolicy:'no-referrer',})",
     )]
     if sorted(request_calls) != sorted(expected_calls):
@@ -2758,7 +2758,7 @@ def validate_link(
             return "internal", "", target
         if parsed.netloc and tag == "a" and attr == "href":
             host = parsed.netloc.lower().split(":")[0]
-            # The redirect host is for the count GET, never a general link or asset.
+            # The redirect host is for rating responses, never a general link or asset.
             if host in ALLOWED_EXTERNAL_HOSTS:
                 return "external", "", None
         return "error", f"external {attr} not allowed: {value}", None

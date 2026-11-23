@@ -75,9 +75,10 @@ class RatingGateTests(unittest.TestCase):
             ("_assets/rating.js", ""),
         ):
             with self.subTest(relative=relative, endpoint=endpoint):
-                self.assertTrue(check_site.javascript_privacy_contract_errors(
-                    relative, self.script(), endpoint
-                ))
+                self.assertIn(
+                    f"forbidden string in js {relative}: fetch(",
+                    check_site.javascript_privacy_contract_errors(relative, self.script(), endpoint),
+                )
         self.assertTrue(check_site.javascript_privacy_contract_errors(
             "_assets/site.js", "fetch ('https://example.com');", ENDPOINT
         ))
@@ -99,6 +100,7 @@ class RatingGateTests(unittest.TestCase):
     def test_rating_requires_fixed_request_options_and_payload(self) -> None:
         script = self.script()
         for text in (
+            script.replace("mode: 'no-cors'", "mode: 'cors'", 1),
             script.replace("credentials: 'omit'", "credentials: 'include'", 1),
             script.replace("referrerPolicy: 'no-referrer'", "referrerPolicy: 'origin'", 1),
             script.replace("{ unit, lesson, rating }", "{ unit, lesson, rating, search }"),
@@ -137,10 +139,10 @@ class RatingGateTests(unittest.TestCase):
                         check_site.javascript_privacy_contract_errors("_assets/rating.js", text, ENDPOINT),
                     )
 
-    def test_post_cannot_follow_a_redirect(self) -> None:
-        for replacement in ("", "redirect: 'follow',", "redirect: 'manual',"):
+    def test_post_requires_follow_and_rejects_error_manual_or_omission(self) -> None:
+        for replacement in ("", "redirect: 'error',", "redirect: 'manual',"):
             with self.subTest(replacement=replacement):
-                text = self.script().replace("redirect: 'error',", replacement)
+                text = self.script().replace("redirect: 'follow',", replacement)
                 self.assertIn(
                     "rating request methods, payload, or privacy options differ",
                     check_site.javascript_privacy_contract_errors("_assets/rating.js", text, ENDPOINT),
@@ -236,7 +238,7 @@ class RatingGateTests(unittest.TestCase):
         ))
         self.assertTrue(check_site.theme_storage_contract_errors(script, ["_assets/extra.js"]))
 
-    def test_csp_allows_only_configured_deployment_and_get_redirect_host(self) -> None:
+    def test_csp_allows_only_configured_deployment_and_redirect_host(self) -> None:
         base = (
             "default-src 'self'; script-src 'self'; connect-src 'none'; "
             "object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
@@ -286,6 +288,7 @@ class RatingGateTests(unittest.TestCase):
             raw.replace("<script", "<!-- <script").replace("</script>", "</script> -->"),
             raw.replace('<script src=', '<script src="https://example.com/rating.js" src='),
             raw.replace('<section class=', '<section data-rating-unit="other" class='),
+            raw.replace('<section class=', '<section aria-label="このレッスンはどうでしたか" class='),
             raw.replace('class="lesson-rating"', 'class="unapproved"'),
             raw.replace('class="rating-count"', 'class="unapproved"'),
             raw.replace("<main>", "").replace("</main>", ""),

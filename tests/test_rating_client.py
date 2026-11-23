@@ -79,7 +79,12 @@ const fetch = (url, options) => {
   if (options.method === 'POST') {
     return (input.postFailure || (input.firstPostFailure && calls.filter(call => call.method === 'POST').length === 1)
       || (input.reasonPostFailure && options.body.has('reason')))
-      ? Promise.reject(new Error('offline')) : Promise.resolve({});
+      ? Promise.reject(new Error('offline')) : Promise.resolve(new Proxy({type: 'opaque'}, {
+        get(_target, key) {
+          if (key === 'then') return undefined;
+          throw new Error('POST response must not be inspected');
+        },
+      }));
   }
   if (input.getFailure) return Promise.reject(new Error('offline'));
   return Promise.resolve({
@@ -226,11 +231,11 @@ class RatingClientTests(unittest.TestCase):
         self.assertEqual(posts[0]["mode"], "no-cors")
         self.assertEqual(posts[0]["credentials"], "omit")
         self.assertEqual(posts[0]["referrerPolicy"], "no-referrer")
-        self.assertEqual(posts[0]["redirect"], "error")
+        self.assertEqual(posts[0]["redirect"], "follow")
         self.assertEqual(posts[0]["optionKeys"], ["body", "credentials", "method", "mode", "redirect", "referrerPolicy"])
         self.assertEqual(result["storage"], {STORAGE_KEY: "2026-10-23"})
         self.assertEqual(result["storageWrites"], [{"key": STORAGE_KEY, "value": "2026-10-23"}])
-        self.assertEqual(result["status"], "「わかった」を送信しました。保存結果は確認できません。")
+        self.assertEqual(result["status"], "「わかった」ありがとう。送れたようです。")
         self.assertTrue(result["optionsHidden"])
         self.assertTrue(result["statusFocused"])
         self.assertEqual(result["statusLive"], "polite")
@@ -239,6 +244,28 @@ class RatingClientTests(unittest.TestCase):
         self.assertEqual(result["actionOrder"], ["rating-options", "rating-status", "rating-feedback"])
         self.assertTrue(all(button["disabled"] for button in result["ratings"]))
         self.assertTrue(result["reasonsHidden"])
+
+    def test_all_posts_follow_without_reading_opaque_responses(self) -> None:
+        result = self.run_client(actions=[
+            {"type": "rating", "value": "lost"},
+            {"type": "reason", "value": "examples"},
+        ])
+        self.assertEqual(len(self.posts(result)), 2)
+        for post in self.posts(result):
+            self.assertEqual(post["redirect"], "follow")
+            self.assertEqual(post["mode"], "no-cors")
+            self.assertEqual(post["credentials"], "omit")
+            self.assertEqual(post["referrerPolicy"], "no-referrer")
+        self.assertEqual(result["status"], "「例が足りない」ありがとう。送れたようです。")
+
+    def test_failed_initial_post_keeps_date_and_does_not_retry(self) -> None:
+        result = self.run_client(postFailure=True, actions=[
+            {"type": "rating", "value": "got"},
+            {"type": "rating", "value": "got"},
+        ])
+        self.assertEqual(len(self.posts(result)), 1)
+        self.assertEqual(result["storage"], {STORAGE_KEY: "2026-10-23"})
+        self.assertEqual(result["status"], "「わかった」を送れませんでした。届いているかもしれないので、送り直しません。")
 
     def test_hard_and_lost_offer_one_optional_reason_after_the_initial_post(self) -> None:
         for rating in ("hard", "lost"):
@@ -266,7 +293,7 @@ class RatingClientTests(unittest.TestCase):
     def test_same_day_is_disabled_and_previous_day_can_answer(self) -> None:
         today = self.run_client(savedDay="2026-10-23", actions=[{"type": "rating", "value": "got"}])
         self.assertEqual(self.posts(today), [])
-        self.assertEqual(today["status"], "今日は送信を試みています（保存結果は確認できません）。")
+        self.assertEqual(today["status"], "今日はもう押しています。また明日ね。")
         self.assertTrue(today["optionsHidden"])
         self.assertFalse(today["statusFocused"])
         self.assertTrue(all(button["disabled"] for button in today["ratings"]))
@@ -280,7 +307,7 @@ class RatingClientTests(unittest.TestCase):
             {"type": "rating", "value": "got"},
         ])
         self.assertEqual(len(self.posts(result)), 2)
-        self.assertIn("送信できませんでした", result["status"])
+        self.assertIn("送れませんでした", result["status"])
         self.assertNotIn("ありがとう", result["status"])
         self.assertEqual(result["storage"], {})
         self.assertTrue(result["counts"][0]["hidden"])
@@ -294,7 +321,7 @@ class RatingClientTests(unittest.TestCase):
         self.assertEqual(len(self.posts(result)), 2)
         self.assertEqual(self.posts(result)[1]["body"]["reason"], "wording")
         self.assertFalse(result["reasonsHidden"])
-        self.assertIn("保存結果は確認できません", result["status"])
+        self.assertEqual(result["status"], "「ことばが難しい」ありがとう。送れたようです。")
         self.assertEqual(len(result["storageWrites"]), 1)
 
     def test_reason_failure_is_reported_without_retry(self) -> None:
@@ -304,7 +331,7 @@ class RatingClientTests(unittest.TestCase):
         ])
         self.assertEqual(len(self.posts(result)), 2)
         self.assertIn("ことばが難しい", result["status"])
-        self.assertIn("送信できませんでした", result["status"])
+        self.assertIn("送れませんでした", result["status"])
         self.assertNotIn("ありがとう", result["status"])
         self.assertEqual(len(result["storageWrites"]), 1)
 

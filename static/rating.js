@@ -38,8 +38,8 @@
     return fetch(ENDPOINT, {
       method: 'POST',
       mode: 'no-cors',
-      // Only the count GET may follow Google's ContentService redirect.
-      redirect: 'error',
+      // ContentService redirects after POST; the opaque response cannot confirm a save.
+      redirect: 'follow',
       body,
       credentials: 'omit',
       referrerPolicy: 'no-referrer',
@@ -99,12 +99,12 @@
       if (moveFocus) status.focus({ preventScroll: true });
     };
 
-    const attempted = '今日は送信を試みています（保存結果は確認できません）。';
+    const attempted = '今日はもう押しています。また明日ね。';
     const showResult = (sent, label) => {
       status.setAttribute('aria-live', 'polite');
       status.textContent = sent
-        ? `「${label}」を送信しました。保存結果は確認できません。`
-        : `「${label}」を送信できませんでした。保存済みの可能性があるため、自動再送はしません。`;
+        ? `「${label}」ありがとう。送れたようです。`
+        : `「${label}」を送れませんでした。届いているかもしれないので、送り直しません。`;
       return sent;
     };
 

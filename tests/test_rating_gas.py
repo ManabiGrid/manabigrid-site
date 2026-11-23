@@ -23,6 +23,7 @@ function create() {
     now: 1700000000000, rows: [headers.slice()], cache: new Map(), hasSheet: true,
     allowedUnits: ['unit-1', 'unit-2', '001', '-12', 'a'.repeat(80)],
     lockAvailable: true, readLockAvailable: true, readReleases: 0, writeLocks: 0, releases: 0, sheetReads: 0, sheetWrites: 0,
+    propertyReads: 0, propertyError: false, propertyLocks: [], heldLocks: 0,
     cacheError: false, readError: false, writeError: false, flushError: false
   };
   class MockDate extends Date {
@@ -63,16 +64,22 @@ function create() {
     },
     LockService: {
       getUserLock() { return {
-        tryLock() { return state.readLockAvailable; },
-        releaseLock() { state.readReleases += 1; }
+        tryLock() { if (state.readLockAvailable) state.heldLocks += 1; return state.readLockAvailable; },
+        releaseLock() { state.readReleases += 1; state.heldLocks -= 1; }
       }; },
       getScriptLock() { state.writeLocks += 1; return {
-        tryLock() { return state.lockAvailable; },
-        releaseLock() { state.releases += 1; }
+        tryLock() { if (state.lockAvailable) state.heldLocks += 1; return state.lockAvailable; },
+        releaseLock() { state.releases += 1; state.heldLocks -= 1; }
       }; }
     },
     PropertiesService: {getScriptProperties() { return {
-      getProperty(key) { assert.equal(key, 'RATING_ALLOWED_UNITS'); return JSON.stringify(state.allowedUnits); }
+      getProperty(key) {
+        assert.equal(key, 'RATING_ALLOWED_UNITS');
+        state.propertyReads += 1;
+        state.propertyLocks.push(state.heldLocks);
+        if (state.propertyError) throw Error('private property failure');
+        return JSON.stringify(state.allowedUnits);
+      }
     }; }},
     CacheService: {
       getScriptCache() { return {
@@ -249,10 +256,12 @@ if (testCase === 'allowlist') {
   }
   assert.equal(state.rows.length, 1);
   assert.equal(state.sheetReads, 0);
-  assert.equal(state.writeLocks, 0);
-  assert.equal(state.cache.size, 0);
+  assert.equal(state.writeLocks, 130);
+  assert.deepEqual([...state.cache.keys()], ['manabigrid-rating-v2:allowed-units']);
+  assert.equal(state.propertyReads, 1);
   for (const invalid of [null, [], ['unit-1', 'unit-1'], ['unit-1\n'], ['unit-1\r'], ['unit-1\u2028'], ['unit-1\u2029'], ['UPPER'], Array(201).fill('unit-1')]) {
     state.allowedUnits = invalid;
+    state.cache.clear();
     assert.deepEqual(post(), {ok: false, error: 'invalid_request'});
   }
 }
@@ -265,7 +274,7 @@ if (testCase === 'cache-only') {
   state.readError = true;
   state.lockAvailable = false;
   assert.equal(get().got, null);
-  state.now += 600000;
+  state.now += 1200000;
   assert.deepEqual(get(), {ok: false, error: 'service_unavailable'});
   assert.equal(state.sheetReads, reads);
   assert.equal(state.writeLocks, 0);
@@ -299,6 +308,98 @@ if (testCase === 'sheet-contract') {
     assert.deepEqual(post(), {ok: false, error: 'service_unavailable'});
     assert.equal(state.rows.length, 1);
   }
+}
+if (testCase === 'units-cache-reuse') {
+  for (const lane of ['get', 'post', 'unknown-get', 'unknown-post']) {
+    const {state, get, post} = create();
+    for (let i = 0; i < 300; i += 1) {
+      const unit = lane.startsWith('unknown') ? 'invented-' + i : 'unit-1';
+      const result = lane.endsWith('get') ? get('unit=' + unit)
+        : post('unit=' + unit + '&lesson=L' + String(i % 100).padStart(2, '0') + '&rating=got');
+      if (lane.startsWith('unknown')) assert.equal(result.error, 'invalid_request');
+      else if (i >= 120) assert.equal(result.error, 'rate_limited');
+    }
+    assert.equal(state.propertyReads, 1, lane);
+    assert.deepEqual(state.propertyLocks, [1], lane);
+    assert.equal(state.rows.length, lane === 'post' ? 121 : 1);
+    if (lane.startsWith('unknown')) {
+      assert.deepEqual([...state.cache.keys()], ['manabigrid-rating-v2:allowed-units']);
+      assert.deepEqual(post(), {ok: true});
+    }
+  }
+}
+if (testCase === 'units-cache-expiry') {
+  const {state, get} = create();
+  get();
+  state.allowedUnits = ['new-unit'];
+  state.now += 599999;
+  assert.equal(get('unit=new-unit').error, 'invalid_request');
+  assert.equal(state.propertyReads, 1);
+  state.now += 1;
+  assert.equal(get('unit=new-unit').error, 'service_unavailable'); // allowed, but no count yet
+  assert.equal(state.propertyReads, 2);
+  assert.equal(get().error, 'invalid_request');
+  assert.equal(state.propertyReads, 2);
+}
+if (testCase === 'units-cache-corruption') {
+  const key = 'manabigrid-rating-v2:allowed-units';
+  for (const value of ['', '{', 'null', '{}', '[]', '["unit-1","unit-1"]',
+      '["UPPER"]', JSON.stringify(['unit-1\n']), JSON.stringify(Array(201).fill('unit-1'))]) {
+    const {state, post} = create();
+    state.cache.set(key, {value, expires: state.now + 600000});
+    assert.deepEqual(post(), {ok: true});
+    assert.equal(state.propertyReads, 1);
+    assert.deepEqual(JSON.parse(state.cache.get(key).value), state.allowedUnits);
+    assert.deepEqual(post(), {ok: true});
+    assert.equal(state.propertyReads, 1);
+  }
+  for (const invalid of [null, [], ['UPPER'], ['unit-1', 'unit-1']]) {
+    const {state, post, get, context} = create();
+    state.allowedUnits = invalid;
+    state.cache.set(key, {value: '{', expires: state.now + 600000});
+    assert.equal(post().error, 'invalid_request');
+    assert.equal(get().error, 'invalid_request');
+    assert.throws(() => context.refreshRatingCounts(), /rating_units_invalid/);
+    assert.equal(state.rows.length, 1);
+    assert.equal(state.sheetReads, 0);
+    assert.equal(state.cache.get(key).value, '{');
+  }
+  const {state, post} = create();
+  state.propertyError = true;
+  assert.equal(post().error, 'invalid_request');
+  assert.equal(state.rows.length, 1);
+}
+if (testCase === 'units-cache-admission') {
+  for (const lane of ['read', 'write']) {
+    const {state, get, post} = create();
+    const request = lane === 'read' ? get : post;
+    if (lane === 'read') state.readLockAvailable = false;
+    else state.lockAvailable = false;
+    assert.equal(request().error, 'busy');
+    assert.equal(state.propertyReads, 0);
+    state.readLockAvailable = state.lockAvailable = true;
+    for (const scope of (lane === 'read' ? ['read:global'] : ['write:global', 'write:lesson:unit-1:L01'])) {
+      state.cache.clear();
+      const limit = scope.includes('lesson') ? 20 : 120;
+      state.cache.set('manabigrid-rating-v2:' + scope, {
+        value: JSON.stringify(Array(limit).fill(state.now)), expires: state.now + 60000
+      });
+      assert.equal(request().error, 'rate_limited');
+      assert.equal(state.propertyReads, 0);
+    }
+    state.cache.clear();
+    request();
+    assert.equal(state.propertyReads, 1);
+    assert.deepEqual(state.propertyLocks, [1]);
+  }
+}
+if (testCase === 'count-cache-margin') {
+  const {state, context, get} = create();
+  context.refreshRatingCounts();
+  state.now += 600001; // one five-minute refresh missed, next slightly delayed
+  assert.deepEqual(get(), {unit: 'unit-1', got: null});
+  state.now += 599999;
+  assert.equal(get().error, 'service_unavailable');
 }
 if (testCase === 'setup') {
   const {state, context} = create();
@@ -361,6 +462,21 @@ class RatingGasTests(unittest.TestCase):
 
     def test_get_cache_miss_expiry_and_corruption_never_scan_sheet(self) -> None:
         self.run_case("cache-only")
+
+    def test_allowlist_cache_reuses_one_property_read_for_300_requests(self) -> None:
+        self.run_case("units-cache-reuse")
+
+    def test_allowlist_cache_expires_after_600_seconds(self) -> None:
+        self.run_case("units-cache-expiry")
+
+    def test_corrupt_allowlist_cache_reloads_and_invalid_properties_fail_closed(self) -> None:
+        self.run_case("units-cache-corruption")
+
+    def test_lock_and_rate_rejections_do_not_read_allowlist_properties(self) -> None:
+        self.run_case("units-cache-admission")
+
+    def test_count_cache_survives_one_missed_refresh_then_expires(self) -> None:
+        self.run_case("count-cache-margin")
 
     def test_manual_setup_keeps_existing_rows(self) -> None:
         self.run_case("setup")
