@@ -1019,6 +1019,49 @@ def set_viewport(
     )
 
 
+def press_first_search_result(
+    pipe: DevToolsSocket,
+    session: str,
+) -> dict[str, object]:
+    """検索欄へ実入力し、欄にフォーカスを残したまま先頭候補を実座標で1回押す。
+
+    スクリプトのclick()ではblurとchangeが起きず、押下中の候補作り直しを検出できない。
+    遷移は止め、changeが先に起きたうえで同じリンクへclickが届いたかを返す。
+    """
+
+    evaluate(
+        pipe,
+        session,
+        "(() => { const input = document.querySelector('[data-content-search-input]'); input.focus(); input.select(); return true; })()",
+    )
+    pipe.call("Input.insertText", {"text": "湿度"}, session)
+    point = evaluate(
+        pipe,
+        session,
+        "new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => { const input = document.querySelector('[data-content-search-input]'); const link = document.querySelector('[data-content-search-list] a'); if (!link || input.value !== '湿度' || document.activeElement !== input) return resolve(false); link.scrollIntoView({block: 'center', behavior: 'instant'}); const state = window.__searchPress = {link, changed: false, clicked: false}; state.onChange = () => { state.changed = !state.clicked; }; input.addEventListener('change', state.onChange); state.onClick = (event) => { event.preventDefault(); state.clicked = event.target.closest('a') === link; }; document.addEventListener('click', state.onClick, true); const rect = link.getClientRects()[0]; resolve({x: rect.left + Math.min(20, rect.width / 2), y: rect.top + rect.height / 2}); })); })",
+    )
+    if not isinstance(point, dict):
+        return {"ready": False, "clicked": False}
+    for event_type in ("mousePressed", "mouseReleased"):
+        pipe.call(
+            "Input.dispatchMouseEvent",
+            {
+                "type": event_type,
+                "x": float(point["x"]),
+                "y": float(point["y"]),
+                "button": "left",
+                "clickCount": 1,
+            },
+            session,
+        )
+    result = evaluate(
+        pipe,
+        session,
+        "new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => { const state = window.__searchPress; document.removeEventListener('click', state.onClick, true); document.querySelector('[data-content-search-input]').removeEventListener('change', state.onChange); delete window.__searchPress; window.scrollTo(0, 0); resolve({ready: true, changed: state.changed, clicked: state.clicked, linkStayed: state.link.isConnected}); })); })",
+    )
+    return result if isinstance(result, dict) else {"ready": True, "clicked": False}
+
+
 def is_white(value: object) -> bool:
     return str(value).replace(" ", "") in {"rgb(255,255,255)", "rgba(255,255,255,1)"}
 
@@ -1712,6 +1755,12 @@ new Promise((resolve) => {
                     or "件中24件を表示" not in str(capped_status.get("status", ""))
                 ):
                     page_errors.append("検索候補の総件数と24件表示上限が読み上げ文で区別されません")
+                press_result = press_first_search_result(pipe, session)
+                metrics["searchResultPress"] = press_result
+                if press_result.get("ready") is not True or press_result.get("changed") is not True:
+                    page_errors.append("検索候補を押した時のchangeを再現できず、押下の検査が成立していません")
+                elif press_result.get("clicked") is not True or press_result.get("linkStayed") is not True:
+                    page_errors.append("検索欄へ入力した直後に候補を1回押してもリンクが反応しません")
                 heading_labels = evaluate(
                     pipe,
                     session,
