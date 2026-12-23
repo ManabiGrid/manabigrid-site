@@ -122,6 +122,8 @@
     const queryParams = new URLSearchParams(window.location.search);
     const exactStatus = normalizeText(queryParams.get('status'));
     let initialHashApplied = false;
+    let renderedQuery = null;
+    let contentResult = { total: 0, shown: 0 };
 
     const update = () => {
       const q = normalizeText(input.value);
@@ -160,9 +162,12 @@
       });
       scheduleScrollableRegionSync();
 
-      const contentResult = hasContentSearch
-        ? buildContentResults(q)
-        : { total: 0, shown: 0 };
+      // changeは結果リンクを押した瞬間（欄を離れた時）にも届く。同じ語で候補を
+      // 作り直すと、押したリンクが消えてクリックが成立しない。
+      if (hasContentSearch && q !== renderedQuery) {
+        contentResult = buildContentResults(q);
+        renderedQuery = q;
+      }
       const contentMatches = contentResult.total;
       if (statusNode) {
         if (shown === 0 && contentMatches === 0) {
