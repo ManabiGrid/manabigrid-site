@@ -20,7 +20,7 @@ const headers = ['timestamp', 'unit', 'lesson', 'rating', 'reason'];
 
 function create() {
   const state = {
-    now: 1700000000000, rows: [headers.slice()], cache: new Map(), hasSheet: true,
+    maxRows: 1000, now: 1700000000000, rows: [headers.slice()], cache: new Map(), hasSheet: true,
     allowedUnits: ['unit-1', 'unit-2', '001', '-12', 'a'.repeat(80)],
     lockAvailable: true, readLockAvailable: true, readReleases: 0, writeLocks: 0, releases: 0, sheetReads: 0, sheetWrites: 0,
     propertyReads: 0, propertyError: false, propertyLocks: [], heldLocks: 0,
@@ -32,9 +32,15 @@ function create() {
   }
   const sheet = {
     getLastRow() { return state.rows.length; },
+    getMaxRows() { return Math.max(state.maxRows, state.rows.length); },
+    insertRowsAfter(row, count) {
+      assert.equal(row, this.getMaxRows());
+      state.maxRows = row + count;
+    },
     getLastColumn() { return Math.max(0, ...state.rows.map(row => row.length)); },
     setFrozenRows() {},
     getRange(row, column, rowCount, columnCount) {
+      if (row + rowCount - 1 > this.getMaxRows()) throw Error('private range outside the grid');
       return {
         setNumberFormat() { return this; },
         getValues() {
@@ -197,6 +203,37 @@ if (testCase === 'get-reject') {
   assert.equal(JSON.parse(context.doGet(null).text).error, 'invalid_request');
   assert.equal(state.sheetReads, 0);
 }
+if (testCase === 'row-limit') {
+  const {state, post} = create();
+  while (state.rows.length < 99999) state.rows.push(headers.slice());
+  assert.deepEqual(post(), {ok: true});
+  assert.equal(state.rows.length, 100000);
+  state.now += 61000;
+  state.cache.clear();
+  assert.deepEqual(post(), {ok: false, error: 'rate_limited'});
+  assert.equal(state.rows.length, 100000);
+}
+
+if (testCase === 'grid-growth') {
+  const {state, post} = create();
+  while (state.rows.length < 999) state.rows.push([0, 'unit-1', 'L01', 'got', '']);
+  assert.deepEqual(post(), {ok: true});
+  assert.equal(state.maxRows, 1000);
+  assert.deepEqual(post(), {ok: true});
+  assert.equal(state.maxRows, 2000);
+  assert.equal(state.rows.length, 1001);
+}
+
+if (testCase === 'row-warning') {
+  const {state, context, get} = create();
+  while (state.rows.length < 79999) state.rows.push([0, 'unit-1', 'L01', 'got', '']);
+  context.refreshRatingCounts();
+  assert.deepEqual(get(), {unit: 'unit-1', got: 79998});
+  state.rows.push([0, 'unit-1', 'L01', 'got', '']);
+  assert.throws(() => context.refreshRatingCounts(), /rating_sheet_nearly_full/);
+  assert.deepEqual(get(), {unit: 'unit-1', got: 79999});
+}
+
 if (testCase === 'lesson-limit') {
   const {state, post} = create();
   for (let i = 0; i < 20; i += 1) assert.equal(post().ok, true);
@@ -438,6 +475,15 @@ class RatingGasTests(unittest.TestCase):
 
     def test_get_rejects_extra_and_duplicate_parameters(self) -> None:
         self.run_case("get-reject")
+
+    def test_total_row_limit_holds_even_after_cache_loss(self) -> None:
+        self.run_case("row-limit")
+
+    def test_post_grows_the_sheet_past_its_initial_grid(self) -> None:
+        self.run_case("grid-growth")
+
+    def test_nearly_full_sheet_alerts_after_updating_counts(self) -> None:
+        self.run_case("row-warning")
 
     def test_lesson_rate_limit_blocks_writes_for_sixty_seconds(self) -> None:
         self.run_case("lesson-limit")

@@ -100,7 +100,7 @@ class RatingGateTests(unittest.TestCase):
     def test_rating_requires_fixed_request_options_and_payload(self) -> None:
         script = self.script()
         for text in (
-            script.replace("mode: 'no-cors'", "mode: 'cors'", 1),
+            script.replace("mode: 'cors'", "mode: 'no-cors'", 1),
             script.replace("credentials: 'omit'", "credentials: 'include'", 1),
             script.replace("referrerPolicy: 'no-referrer'", "referrerPolicy: 'origin'", 1),
             script.replace("{ unit, lesson, rating }", "{ unit, lesson, rating, search }"),
@@ -154,7 +154,7 @@ class RatingGateTests(unittest.TestCase):
             ("'?unit='", "' ?unit='"),
             ("'?unit='", "'?unit= '"),
             ("'no-referrer'", "'no- referrer'"),
-            ("'no-cors'", "'no- cors'"),
+            ("'cors'", "' cors'"),
             ("'omit'", "' omit'"),
             ("'reason'", "'rea son'"),
             ("padStart(2, '0')", "padStart(2, ' 0')"),

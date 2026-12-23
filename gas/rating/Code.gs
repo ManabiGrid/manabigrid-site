@@ -13,6 +13,8 @@ var RATING_CONFIG = Object.freeze({
   unitCacheSeconds: 600,
   maxUnits: 200,
   lessonPerMinute: 20,
+  maxRows: 100000,
+  warnRows: 80000,
   lockTimeoutMs: 2000,
   cachePrefix: 'manabigrid-rating-v2:'
 });
@@ -65,6 +67,10 @@ function doPost(e) {
     if (admissionError) return {ok: false, error: admissionError};
     var sheet = ratingSheet_();
     var nextRow = sheet.getLastRow() + 1;
+    // A hard ceiling that does not depend on CacheService keeps refreshes bounded.
+    if (nextRow > RATING_CONFIG.maxRows) return {ok: false, error: 'rate_limited'};
+    // getRange fails past the grid, and a new sheet starts with only about 1,000 rows.
+    if (nextRow > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1000);
     // Preserve numeric-looking unit IDs exactly; only these five cells are stored.
     sheet.getRange(nextRow, 2, 1, 4).setNumberFormat('@');
     sheet.getRange(nextRow, 1, 1, 5).setValues([
@@ -129,6 +135,8 @@ function refreshRatingCounts() {
     });
   });
   CacheService.getScriptCache().putAll(updates, RATING_CONFIG.countCacheSeconds);
+  // Counts are already published; failing here makes Google notify the owner in time.
+  if (lastRow >= RATING_CONFIG.warnRows) throw new Error('rating_sheet_nearly_full');
 }
 
 /** Deployment-owned allowlist, exported from the fresh site's units inventory. */

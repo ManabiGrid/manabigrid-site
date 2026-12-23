@@ -77,14 +77,20 @@ const fetch = (url, options) => {
     optionKeys: Object.keys(options).sort(),
   });
   if (options.method === 'POST') {
+    if (input.firstPostPending && calls.filter(call => call.method === 'POST').length === 1) return new Promise(() => {});
     return (input.postFailure || (input.firstPostFailure && calls.filter(call => call.method === 'POST').length === 1)
       || (input.reasonPostFailure && options.body.has('reason')))
-      ? Promise.reject(new Error('offline')) : Promise.resolve(new Proxy({type: 'opaque'}, {
-        get(_target, key) {
-          if (key === 'then') return undefined;
-          throw new Error('POST response must not be inspected');
+      ? Promise.reject(new Error('offline')) : Promise.resolve({
+        ok: input.postOk !== false,
+        json: async () => {
+          const isReason = options.body.has('reason');
+          if (input.lateReply === (isReason ? 'reason' : 'rating')) {
+            for (let turn = 0; turn < 30; turn += 1) await null;
+          }
+          if (input.postInvalidJson) throw new Error('invalid JSON');
+          return (isReason ? input.reasonReply : input.ratingReply) || {ok: true};
         },
-      }));
+      });
   }
   if (input.getFailure) return Promise.reject(new Error('offline'));
   return Promise.resolve({
@@ -104,6 +110,10 @@ const context = {
       storageReads += 1;
       if (input.storageFailure) throw new Error('storage unavailable');
       return storage.get(key) ?? null;
+    },
+    removeItem: (key) => {
+      if (input.storageFailure) throw new Error('storage unavailable');
+      storage.delete(key);
     },
     setItem: (key, value) => {
       if (input.storageFailure) throw new Error('storage unavailable');
@@ -228,14 +238,14 @@ class RatingClientTests(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0]["url"], ENDPOINT)
         self.assertEqual(posts[0]["body"], {"unit": UNIT, "lesson": "L01", "rating": "got"})
-        self.assertEqual(posts[0]["mode"], "no-cors")
+        self.assertEqual(posts[0]["mode"], "cors")
         self.assertEqual(posts[0]["credentials"], "omit")
         self.assertEqual(posts[0]["referrerPolicy"], "no-referrer")
         self.assertEqual(posts[0]["redirect"], "follow")
         self.assertEqual(posts[0]["optionKeys"], ["body", "credentials", "method", "mode", "redirect", "referrerPolicy"])
         self.assertEqual(result["storage"], {STORAGE_KEY: "2026-10-23"})
         self.assertEqual(result["storageWrites"], [{"key": STORAGE_KEY, "value": "2026-10-23"}])
-        self.assertEqual(result["status"], "「わかった」ありがとう。送れたようです。")
+        self.assertEqual(result["status"], "「わかった」を送りました。ありがとう。")
         self.assertTrue(result["optionsHidden"])
         self.assertTrue(result["statusFocused"])
         self.assertEqual(result["statusLive"], "polite")
@@ -245,7 +255,7 @@ class RatingClientTests(unittest.TestCase):
         self.assertTrue(all(button["disabled"] for button in result["ratings"]))
         self.assertTrue(result["reasonsHidden"])
 
-    def test_all_posts_follow_without_reading_opaque_responses(self) -> None:
+    def test_all_posts_use_the_fixed_privacy_options(self) -> None:
         result = self.run_client(actions=[
             {"type": "rating", "value": "lost"},
             {"type": "reason", "value": "examples"},
@@ -253,10 +263,10 @@ class RatingClientTests(unittest.TestCase):
         self.assertEqual(len(self.posts(result)), 2)
         for post in self.posts(result):
             self.assertEqual(post["redirect"], "follow")
-            self.assertEqual(post["mode"], "no-cors")
+            self.assertEqual(post["mode"], "cors")
             self.assertEqual(post["credentials"], "omit")
             self.assertEqual(post["referrerPolicy"], "no-referrer")
-        self.assertEqual(result["status"], "「例が足りない」ありがとう。送れたようです。")
+        self.assertEqual(result["status"], "「例が足りない」を送りました。ありがとう。")
 
     def test_failed_initial_post_keeps_date_and_does_not_retry(self) -> None:
         result = self.run_client(postFailure=True, actions=[
@@ -279,7 +289,7 @@ class RatingClientTests(unittest.TestCase):
                 self.assertEqual([button["text"] for button in result["reasons"]], [
                     "例が足りない", "ことばが難しい", "話が飛ぶ", "まちがいがありそう",
                 ])
-                self.assertEqual(result["postCountBeforeMicrotasks"], 1)
+                self.assertEqual(result["postCountBeforeMicrotasks"], 2)
                 posts = self.posts(result)
                 self.assertEqual(len(posts), 2)
                 self.assertEqual(posts[0]["body"], {"unit": UNIT, "lesson": "L01", "rating": rating})
@@ -289,6 +299,14 @@ class RatingClientTests(unittest.TestCase):
                 self.assertTrue(all(button["disabled"] for button in result["reasons"]))
                 self.assertEqual(len(result["storageWrites"]), 1)
                 self.assertTrue(result["statusFocused"])
+
+    def test_reason_does_not_wait_for_a_stalled_initial_post(self) -> None:
+        result = self.run_client(firstPostPending=True, actions=[
+            {"type": "rating", "value": "hard"},
+            {"type": "reason", "value": "jump"},
+        ])
+        self.assertEqual(len(self.posts(result)), 2)
+        self.assertEqual(result["status"], "「話が飛ぶ」を送りました。ありがとう。")
 
     def test_same_day_is_disabled_and_previous_day_can_answer(self) -> None:
         today = self.run_client(savedDay="2026-10-23", actions=[{"type": "rating", "value": "got"}])
@@ -321,7 +339,7 @@ class RatingClientTests(unittest.TestCase):
         self.assertEqual(len(self.posts(result)), 2)
         self.assertEqual(self.posts(result)[1]["body"]["reason"], "wording")
         self.assertFalse(result["reasonsHidden"])
-        self.assertEqual(result["status"], "「ことばが難しい」ありがとう。送れたようです。")
+        self.assertEqual(result["status"], "「ことばが難しい」を送りました。ありがとう。")
         self.assertEqual(len(result["storageWrites"]), 1)
 
     def test_reason_failure_is_reported_without_retry(self) -> None:
@@ -330,10 +348,67 @@ class RatingClientTests(unittest.TestCase):
             {"type": "reason", "value": "wording"},
         ])
         self.assertEqual(len(self.posts(result)), 2)
-        self.assertIn("ことばが難しい", result["status"])
-        self.assertIn("送れませんでした", result["status"])
-        self.assertNotIn("ありがとう", result["status"])
+        self.assertEqual(result["status"], "「すこしむずかしい」は送りました。理由は届いたか確かめられませんでした。")
         self.assertEqual(len(result["storageWrites"]), 1)
+
+    def test_definite_refusal_is_reported_and_leaves_today_open(self) -> None:
+        for error in ("busy", "rate_limited", "invalid_request"):
+            with self.subTest(error=error):
+                result = self.run_client(ratingReply={"ok": False, "error": error}, actions=[
+                    {"type": "rating", "value": "got"},
+                ])
+                self.assertIn("「わかった」は今は受け付けられませんでした", result["status"])
+                self.assertNotIn("ありがとう", result["status"])
+                self.assertEqual(result["storage"], {})
+                self.assertEqual(len(self.posts(result)), 1)
+
+    def test_unknown_outcomes_never_claim_a_save_and_close_today(self) -> None:
+        for options in (
+            {"ratingReply": {"ok": False, "error": "service_unavailable"}}, {"ratingReply": {"ok": "true"}},
+            {"ratingReply": {"unexpected": 1}}, {"postOk": False}, {"postInvalidJson": True},
+        ):
+            with self.subTest(options=options):
+                result = self.run_client(actions=[{"type": "rating", "value": "got"}], **options)
+                self.assertIn("届いているかもしれない", result["status"])
+                self.assertEqual(result["storage"], {STORAGE_KEY: "2026-10-23"})
+
+    def test_rating_and_reason_outcomes_are_combined(self) -> None:
+        busy = {"ok": False, "error": "busy"}
+        actions = [{"type": "rating", "value": "hard"}, {"type": "reason", "value": "jump"}]
+        saved_reason = self.run_client(ratingReply=busy, actions=actions)
+        self.assertEqual(saved_reason["status"], "「話が飛ぶ」を送りました。ありがとう。")
+        self.assertEqual(saved_reason["storage"], {STORAGE_KEY: "2026-10-23"})
+        saved_rating = self.run_client(reasonReply=busy, actions=actions)
+        self.assertEqual(saved_rating["status"], "「すこしむずかしい」は送りました。理由は今は受け付けられませんでした。")
+        self.assertEqual(saved_rating["storage"], {STORAGE_KEY: "2026-10-23"})
+        neither = self.run_client(ratingReply=busy, reasonReply=busy, actions=actions)
+        self.assertIn("「すこしむずかしい」は今は受け付けられませんでした", neither["status"])
+        self.assertEqual(neither["storage"], {})
+
+    def test_all_nine_outcomes_agree_in_both_reply_orders(self) -> None:
+        replies = {"saved": {"ok": True}, "refused": {"ok": False, "error": "busy"},
+                   "unknown": {"ok": False, "error": "service_unavailable"}}
+        expected = {
+            ("saved", "refused"): "理由は今は受け付けられませんでした", ("saved", "unknown"): "理由は届いたか確かめられませんでした",
+            ("refused", "refused"): "もう一度押せます", ("refused", "unknown"): "届いているかもしれない",
+            ("unknown", "refused"): "届いているかもしれない", ("unknown", "unknown"): "届いているかもしれない",
+        }
+        for rating in replies:
+            for reason in replies:
+                for late in ("rating", "reason"):
+                    with self.subTest(rating=rating, reason=reason, late=late):
+                        result = self.run_client(
+                            ratingReply=replies[rating], reasonReply=replies[reason], lateReply=late,
+                            actions=[{"type": "rating", "value": "hard"}, {"type": "reason", "value": "jump"}],
+                        )
+                        self.assertIn(expected.get((rating, reason), "「話が飛ぶ」を送りました"), result["status"])
+                        closed = {} if rating == reason == "refused" else {STORAGE_KEY: "2026-10-23"}
+                        self.assertEqual(result["storage"], closed)
+
+    def test_day_is_closed_while_the_reply_is_pending(self) -> None:
+        result = self.run_client(firstPostPending=True, actions=[{"type": "rating", "value": "got"}])
+        self.assertEqual(result["status"], "「わかった」を送信中…")
+        self.assertEqual(result["storage"], {STORAGE_KEY: "2026-10-23"})
 
     def test_counts_show_only_valid_unit_totals_above_ten(self) -> None:
         hidden_payloads = [

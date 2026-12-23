@@ -1833,7 +1833,7 @@ def csp_contract_errors(content: str, rating_endpoint: str = "") -> List[str]:
     """Permit the configured deployment path and the Google redirect host.
 
     CSP cannot constrain request methods. The rating script contract fixes both
-    initial request URLs and requires follow for the opaque POST below.
+    initial request URLs and requires follow for the POST below.
     """
     directives = [item.strip() for item in content.split(";") if item.strip()]
     expected_connect = (
@@ -2443,7 +2443,7 @@ def rating_script_contract_errors(text: str, endpoint: str) -> List[str]:
         for call in re.findall(r"\bfetch\s*\(.*?\}\s*\)", text, re.DOTALL)
     ]
     expected_calls = [javascript_contract_tokens(value) for value in (
-        "fetch(ENDPOINT,{method:'POST',mode:'no-cors',redirect:'follow',body,credentials:'omit',referrerPolicy:'no-referrer',})",
+        "fetch(ENDPOINT,{method:'POST',mode:'cors',redirect:'follow',body,credentials:'omit',referrerPolicy:'no-referrer',})",
         "fetch(ENDPOINT+'?unit='+encodeURIComponent(unit),{method:'GET',credentials:'omit',referrerPolicy:'no-referrer',})",
     )]
     if sorted(request_calls) != sorted(expected_calls):
@@ -2469,9 +2469,10 @@ def rating_script_contract_errors(text: str, endpoint: str) -> List[str]:
     if accesses != [
         ("getItem", javascript_contract_tokens("storageKey")),
         ("setItem", javascript_contract_tokens("storageKey,today")),
+        ("removeItem", javascript_contract_tokens("storageKey")),
     ]:
         errors.append("rating storage read and write arguments are not exact")
-    if text.lower().count("localstorage") != 2 or text.count("storageKey") != 3:
+    if text.lower().count("localstorage") != 3 or text.count("storageKey") != 4:
         errors.append("rating script contains an additional storage access or key use")
     date_declarations = re.findall(r"\bconst\s+today\s*=\s*([^;]+);", text)
     expected_date = (
